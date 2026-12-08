@@ -16,6 +16,7 @@ from typing import Any
 import boto3
 from boto3.s3.transfer import TransferConfig
 from botocore.config import Config
+from botocore.exceptions import ClientError
 
 from secret_resolver import resolve_secret_mapping, resolve_secret_text
 
@@ -332,10 +333,19 @@ def _normalized_iso8601(value: datetime | None) -> str:
     return value.isoformat()
 
 
-def _head_object_if_exists(s3_client: Any, bucket: str, key: str) -> dict[str, Any] | None:
+def _sse_customer_args(extra_args: dict[str, Any]) -> dict[str, Any]:
+    return {k: v for k, v in extra_args.items() if k.startswith("SSECustomer")}
+
+
+def _head_object_if_exists(
+    s3_client: Any, bucket: str, key: str, sse_customer_args: dict[str, Any] | None = None
+) -> dict[str, Any] | None:
     try:
-        return s3_client.head_object(Bucket=bucket, Key=key)
-    except Exception:
+        return s3_client.head_object(Bucket=bucket, Key=key, **(sse_customer_args or {}))
+    except Exception as exc:
+        status = exc.response.get("ResponseMetadata", {}).get("HTTPStatusCode") if isinstance(exc, ClientError) else None
+        if status != 404:
+            logger.warning("HEAD s3://%s/%s failed, object will be re-copied: %s", bucket, key, exc)
         return None
 
 
@@ -423,11 +433,15 @@ def _copy_one_object(
     target_key = _dest_key_for(source_key, source_prefix, dest_prefix)
 
     compress_this = _should_compress(source_key, size, compression)
+    extra_args = _upload_extra_args(destination_encryption)
 
     if compress_this:
         destination_head = None
         if target_key in destination_objects:
-            destination_head = _head_object_if_exists(dst_client, destination_bucket, target_key)
+            # SSE-C objects reject HEAD (400) unless the same customer key is supplied.
+            destination_head = _head_object_if_exists(
+                dst_client, destination_bucket, target_key, _sse_customer_args(extra_args)
+            )
         should_copy = _should_copy_with_compression(
             size,
             source_last_modified,
@@ -458,7 +472,6 @@ def _copy_one_object(
     response = src_client.get_object(**get_kwargs)
     body = response["Body"]
     try:
-        extra_args = _upload_extra_args(destination_encryption)
         if compress_this:
             source_metadata = response.get("Metadata") or {}
             merged_metadata = {str(k): str(v) for k, v in source_metadata.items()}

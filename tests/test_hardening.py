@@ -349,6 +349,68 @@ def test_compressed_copy_skips_head_when_destination_is_missing(monkeypatch, tmp
     }
 
 
+def test_compressed_copy_skips_unchanged_sse_c_destination_object():
+    from datetime import datetime, timezone
+
+    from boto3.s3.transfer import TransferConfig
+    from botocore.exceptions import ClientError
+    from plugins.s3_to_s3 import _copy_one_object
+
+    customer_key = base64.b64encode(b"k" * 32).decode("ascii")
+    last_modified = datetime(2026, 11, 1, tzinfo=timezone.utc)
+
+    class SourceClient:
+        def get_object(self, **kwargs):
+            pytest.fail("unchanged object should not be downloaded")
+
+    class SseCDestinationClient:
+        def __init__(self):
+            self.head_calls: list[dict] = []
+
+        def head_object(self, **kwargs):
+            self.head_calls.append(kwargs)
+            if kwargs.get("SSECustomerKey") != customer_key:
+                raise ClientError(
+                    {"Error": {"Code": "400", "Message": "Bad Request"}, "ResponseMetadata": {"HTTPStatusCode": 400}},
+                    "HeadObject",
+                )
+            return {"Metadata": {"source_size": "2048", "source_last_modified": last_modified.isoformat()}}
+
+        def upload_file(self, *args, **kwargs):
+            pytest.fail("unchanged object should not be re-uploaded")
+
+    dst = SseCDestinationClient()
+    result = _copy_one_object(
+        source_key="logs/example.json",
+        source_meta={"size": 2048, "last_modified": last_modified},
+        source_bucket="source",
+        source_prefix="",
+        dest_prefix="",
+        src_client=SourceClient(),
+        dst_client=dst,
+        source_encryption={},
+        destination_encryption={"mode": "SSE-C", "customer_key": customer_key},
+        src_region="us-east-1",
+        src_creds={},
+        destination_bucket="destination",
+        destination_objects={"logs/example.json": {"size": 700, "last_modified": last_modified}},
+        transfer_config=TransferConfig(),
+        size_only=False,
+        exact_timestamps=False,
+        compression={
+            "enabled": True,
+            "algorithm": "gzip",
+            "level": 6,
+            "min_size_bytes": 0,
+            "include_extensions": [".json"],
+            "exclude_extensions": [],
+        },
+    )
+
+    assert result["skipped"] == 1 and result["copied"] == 0
+    assert dst.head_calls[0]["SSECustomerAlgorithm"] == "AES256"
+
+
 def test_worker_registration_and_token():
     client = TestClient(api_app, headers=TEST_API_HEADERS)
     worker_id = _register_worker(client, "alpha")
